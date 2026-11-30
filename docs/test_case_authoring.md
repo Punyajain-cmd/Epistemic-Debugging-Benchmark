@@ -19,7 +19,8 @@ test_cases/<category>/<ID>_<short_description>.yaml
   - `IN` = Instrumentation Artifact
   - `PL` = Protocol/Human Loophole
   - `FH` = Flawed Hypothesis
-- **Example**: `test_cases/reagent_flaw/RF-001_buffer_ph_drift.yaml`
+- Incomplete, noisy, distractor, and ambiguous **regimes** keep the same prefixes. Put those files in `test_cases/incomplete/` or `test_cases/ambiguous/` and set `information_regime`.
+- Register the ID in `test_cases/splits.yaml`.
 
 ## YAML Schema
 

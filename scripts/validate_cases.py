@@ -56,7 +56,7 @@ def main(validate_all: bool, case_path: str | None, category: str | None, verbos
     elif validate_all:
         files_to_validate = sorted(test_cases_dir.rglob("*.yaml"))
         # Exclude manifest
-        files_to_validate = [f for f in files_to_validate if f.name != "manifest.yaml"]
+        files_to_validate = [f for f in files_to_validate if f.name not in {"manifest.yaml", "splits.yaml", "catalog.yaml"}]
     else:
         console.print("[yellow]Specify --all, --case, or --category[/yellow]")
         sys.exit(1)
@@ -83,10 +83,10 @@ def main(validate_all: bool, case_path: str | None, category: str | None, verbos
         if success:
             passed += 1
             if verbose:
-                table.add_row("✅ PASS", case_id, rel_path, "")
+                table.add_row("PASS", case_id, rel_path, "")
         else:
             failed += 1
-            table.add_row("❌ FAIL", case_id, rel_path, error or "Unknown error")
+            table.add_row("FAIL", case_id, rel_path, error or "Unknown error")
 
     if verbose or failed > 0:
         console.print(table)
@@ -96,9 +96,9 @@ def main(validate_all: bool, case_path: str | None, category: str | None, verbos
                   f"out of {len(files_to_validate)} total[/bold]")
 
     if failed == 0:
-        console.print("[green]✅ All test cases are valid![/green]\n")
+        console.print("[green]All test cases are valid.[/green]\n")
     else:
-        console.print("[red]❌ Some test cases have validation errors.[/red]\n")
+        console.print("[red]Some test cases have validation errors.[/red]\n")
         sys.exit(1)
 
 

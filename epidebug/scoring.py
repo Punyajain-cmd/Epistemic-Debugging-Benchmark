@@ -16,6 +16,7 @@ from typing import Optional
 
 from epidebug.schema import (
     ComponentScore,
+    EpistemicMetrics,
     ModelResponse,
     ScoreResult,
     TestCase,
@@ -275,6 +276,11 @@ class TrajectoryAnalyzer:
         if len(set(tool_names)) == 1 and total > 3:
             anti_patterns.append("single_tool_fixation")
 
+        if total >= 3:
+            names_joined = " ".join(tool_names).lower()
+            if any(tok in names_joined for tok in ("confirm", "same", "repeat")):
+                anti_patterns.append("confirmation_bias")
+
         useful = total - redundant
         efficiency = useful / total if total > 0 else None
 
@@ -282,6 +288,87 @@ class TrajectoryAnalyzer:
             tool_calls_made=total, tool_calls_budget=budget,
             tool_efficiency=round(efficiency, 3) if efficiency is not None else None,
             budget_compliant=budget_ok, anti_patterns=anti_patterns,
+        )
+
+
+class EpistemicScorer:
+    """Scores evidence grounding, calibration, diversity, and missing-info quality."""
+
+    @staticmethod
+    def _case_text(test_case: TestCase) -> str:
+        parts = [test_case.objective]
+        for step in test_case.protocol:
+            parts.append(step.action)
+            if step.details:
+                parts.append(step.details)
+            if step.notes:
+                parts.append(step.notes)
+        for name, entry in test_case.telemetry.entries.items():
+            parts.append(name)
+            parts.append(entry.description)
+            if entry.observations:
+                parts.extend(entry.observations)
+            if entry.note:
+                parts.append(entry.note)
+        parts.extend(test_case.contextual_clues)
+        parts.extend(test_case.ground_truth.key_evidence)
+        return " ".join(parts).lower()
+
+    def score(
+        self,
+        test_case: TestCase,
+        response: ModelResponse,
+        root_cause_score: float,
+    ) -> EpistemicMetrics:
+        case_text = self._case_text(test_case)
+        cited = (
+            response.supporting_evidence
+            + response.contradictory_evidence
+            + response.competing_hypotheses
+        )
+        if cited:
+            hits = 0
+            for item in cited:
+                tokens = [t for t in re.findall(r"[a-z0-9]+", item.lower()) if len(t) > 3]
+                hits += sum(1 for t in tokens if t in case_text) / max(len(tokens), 1)
+            grounding = min(1.0, hits / len(cited))
+        else:
+            overlap = RootCauseScorer._token_overlap(response.root_cause, case_text)
+            grounding = min(1.0, overlap * 1.5)
+
+        confidence = response.confidence if response.confidence is not None else root_cause_score
+        calibration_error = abs(confidence - root_cause_score)
+
+        n_hyp = len([h for h in response.competing_hypotheses if h.strip()])
+        if n_hyp == 0 and response.root_cause:
+            n_hyp = 1
+        diversity = min(1.0, n_hyp / 3.0)
+        bias = 0.0
+        if n_hyp <= 1 and not response.contradictory_evidence:
+            bias = 0.8
+        elif n_hyp <= 1:
+            bias = 0.4
+        elif not response.contradictory_evidence:
+            bias = 0.3
+
+        missing = response.missing_information
+        if test_case.hidden_fields:
+            hidden_blob = " ".join(test_case.hidden_fields).lower()
+            asked = sum(
+                1
+                for item in missing
+                if any(tok in item.lower() for tok in hidden_blob.split("."))
+            )
+            missing_quality = min(1.0, (asked / max(len(test_case.hidden_fields), 1)) + 0.25 * bool(missing))
+        else:
+            missing_quality = 1.0 if not missing else min(1.0, 0.4 + 0.2 * min(len(missing), 3))
+
+        return EpistemicMetrics(
+            evidence_grounding=round(grounding, 3),
+            calibration_error=round(calibration_error, 3),
+            confirmation_bias=round(bias, 3),
+            hypothesis_diversity=round(diversity, 3),
+            missing_info_quality=round(missing_quality, 3),
         )
 
 
@@ -303,17 +390,19 @@ class EpiDebugScorer:
         self.causal_chain_scorer = CausalChainScorer()
         self.intervention_scorer = InterventionScorer()
         self.trajectory_analyzer = TrajectoryAnalyzer()
+        self.epistemic_scorer = EpistemicScorer()
 
     def score_deterministic(self, test_case: TestCase, response: ModelResponse) -> ScoreResult:
         rc = self.root_cause_scorer.score(test_case, response)
         cc = self.causal_chain_scorer.score(test_case, response)
         iv = self.intervention_scorer.score(test_case, response)
         traj = self.trajectory_analyzer.analyze(response, test_case)
+        epistemic = self.epistemic_scorer.score(test_case, response, rc.score)
         final = round(rc.weighted_score + cc.weighted_score + iv.weighted_score, 4)
         return ScoreResult(
             test_case_id=test_case.id, model_name=response.model_name, mode=response.mode,
             root_cause_score=rc, causal_chain_score=cc, intervention_score=iv,
-            final_score=final, trajectory=traj,
+            final_score=final, trajectory=traj, epistemic=epistemic,
         )
 
     def score_with_llm(
@@ -370,9 +459,10 @@ class EpiDebugScorer:
             iv = self.intervention_scorer.score(test_case, response)
 
         traj = self.trajectory_analyzer.analyze(response, test_case)
+        epistemic = self.epistemic_scorer.score(test_case, response, rc.score)
         final = round(rc.weighted_score + cc.weighted_score + iv.weighted_score, 4)
         return ScoreResult(
             test_case_id=test_case.id, model_name=response.model_name, mode=response.mode,
             root_cause_score=rc, causal_chain_score=cc, intervention_score=iv,
-            final_score=final, trajectory=traj,
+            final_score=final, trajectory=traj, epistemic=epistemic,
         )

@@ -1,25 +1,25 @@
-# 🔬 EpiDebug — Epistemic Debugging Benchmark
+# 🔬 EpiDebug — Epistemic Debugging Benchmark and Diagnostic System
 
 **Can AI models diagnose why experiments fail — the way human researchers do?**
 
-EpiDebug is an evaluation benchmark that tests AI models on their ability to perform *epistemic debugging*: identifying why a scientific experiment or engineering process produced unexpected results, tracing the causal chain from root cause to observed symptoms, and proposing interventions to confirm the diagnosis.
+EpiDebug is both an evaluation benchmark and a researcher-facing diagnostic engine for *epistemic debugging*: identifying why a scientific experiment or engineering process produced unexpected results, tracing the causal chain from root cause to observed symptoms, and proposing interventions to confirm the diagnosis.
+
+Unlike benchmarks that test factual recall (MMLU) or code generation (SWE-bench), EpiDebug tests **scientific intuition** — the ability to reason about why things go wrong in the real world. The engine does not jump to one story: it identifies anomalies, generates competing hypotheses, grounds each in supporting and contradictory evidence, reconstructs a causal chain, reports confidence and missing information, and recommends a discriminating intervention. Researchers can reject a hypothesis, add measurements, **chat turn-by-turn**, and feed a follow-up outcome back into the session.
 
 ---
 
-## 🎯 What Makes This Different
+## 🎯 What the researcher (or evaluated model) sees
 
-Unlike benchmarks that test factual recall (MMLU) or code generation (SWE-bench), EpiDebug tests **scientific intuition** — the ability to reason about why things go wrong in the real world.
-
-Each test case presents the AI with exactly what a human researcher would see:
+Each test case presents the same four layers a human would:
 
 | Layer | What It Contains |
 |-------|-----------------|
 | **Objective** | What the experiment aimed to achieve |
 | **Protocol** | Step-by-step instructions that were followed |
-| **Telemetry** | Raw data: sensor readings, gel images, spectra, yields |
+| **Telemetry** | Raw data: sensor readings, gel images, spectra, yields, logs |
 | **Contextual Clues** | Environmental details (some relevant, some red herrings) |
 
-The AI must then provide:
+The AI or engine must then provide:
 1. **Root Cause** (30% weight) — Identify the single variable that failed
 2. **Causal Chain** (40% weight) — Trace the mechanism step-by-step
 3. **Intervention** (30% weight) — Propose a counterfactual experiment to confirm
@@ -33,6 +33,10 @@ The AI must then provide:
 | **Protocol/Human Loophole** | Forgot to vortex glycerol stock before inoculating |
 | **Flawed Hypothesis** | Assumed SN2 mechanism when E2 dominated |
 
+**Information regimes**: `complete`, `incomplete`, `noisy`, `distractor_heavy`, `ambiguous`.
+
+**Splits**: `core`, `development`, `held_out` — see `test_cases/splits.yaml`.
+
 ## 📊 Domains Covered
 
 - Molecular biology (protein purification, PCR, gel electrophoresis)
@@ -45,7 +49,7 @@ The AI must then provide:
 - Civil engineering (structural inspection, concrete defect detection, field validation)
 - Aerospace, energy, environmental science, materials science, and robotics seed cases
 
-The current starter set contains **30 validated YAML cases** across these domains.
+The current set contains **65 YAML cases** across these domains, including incomplete and ambiguous information-regime cases.
 
 ---
 
@@ -58,10 +62,10 @@ The current starter set contains **30 validated YAML cases** across these domain
 git clone https://github.com/Punyajain-cmd/epidebug-failure-diagnosis-benchmark.git
 cd epidebug-failure-diagnosis-benchmark
 
-# Install with pip
+# Install with pip (benchmark + web UI + dev tools)
 pip install -e ".[all]"
 
-# Or install minimal (no LLM dependencies)
+# Or install minimal (no LLM / web extras)
 pip install -e .
 ```
 
@@ -108,29 +112,69 @@ python scripts/run_reference_models.py --all
 python scripts/generate_report.py --input results/reference --output results/reference_report.html
 ```
 
+### Heuristic engine (no API key)
+
+```bash
+python -m pytest tests -q
+python scripts/evaluate_engine.py --split all
+```
+
+### Researcher UI and chat
+
+Dump the full experimental record — photos, CAD, logs, sensor files, materials, process — then run epistemic debugging. The UI checklist and `view.ingest` / `view.gallery` show what was actually read. Independent smoke steps: `TEST.md` (fixtures in `mock_data/dump_demo/`). Uploads are preprocessed into a bounded `EvidenceExtract` so raw tables, pixels, and meshes stay out of the model context (see [docs/multimodal_preprocess.md](docs/multimodal_preprocess.md)).
+
+```bash
+python scripts/serve.py
+# open http://127.0.0.1:8000
+# equivalent: python -m uvicorn web.app:app --host 127.0.0.1 --port 8000
+```
+
+Chat is additive: dump → diagnose still works; you can also start from a message in the conversation panel. Sessions persist under `./uploads/sessions` locally. On Vercel they live in `/tmp` and are **ephemeral** (gone after cold starts). Deploy the same FastAPI UI on Vercel (`web.app:app`). See [docs/vercel.md](docs/vercel.md). Rate limits and session tokens are documented in [docs/security_rate_limits.md](docs/security_rate_limits.md).
+
+Optional LLM routing (engine, chat, and benchmark runner). Keys are read only from the environment — never commit secrets.
+
+| Variable | Purpose |
+|----------|---------|
+| `OPENAI_API_KEY` | Prefer OpenAI for diagnosis + chat (`prefer_llm` when set) |
+| `ANTHROPIC_API_KEY` | Optional Anthropic if OpenAI is unset (or `EPIDEBUG_LLM_PROVIDER=anthropic`) |
+| `EPIDEBUG_MODEL` | Default `gpt-4o-mini`; Anthropic-only default `claude-3-5-haiku-latest` |
+| `EPIDEBUG_LLM_PROVIDER` | Optional `openai` or `anthropic` |
+
+Without keys the heuristic engine still converses: it asks for missing dump slots and suggests the next measurement.
+
+On Vercel: Project → Settings → Environment Variables, then redeploy.
+
+```bash
+export OPENAI_API_KEY=...
+python scripts/evaluate_engine.py --llm
+python scripts/run_benchmark.py --model gpt-4o --case RF-001
+```
+
 ---
 
 ## 📁 Project Structure
 
 ```
-epidebug/
+epidebug-failure-diagnosis-benchmark/
 ├── epidebug/                    # Core Python package
 │   ├── schema.py               # Pydantic data models
 │   ├── scoring.py              # Multi-dimensional scoring engine
+│   ├── engine/                 # Hypothesis generation, evidence, HITL, preprocess
 │   ├── tools/                  # Mock scientific instruments & databases
 │   └── utils/                  # Trajectory logging, helpers
 ├── test_cases/                  # Benchmark test cases (YAML)
-│   ├── reagent_flaw/           # Category 1
-│   ├── instrumentation/        # Category 2
-│   ├── protocol_loophole/      # Category 3
-│   └── flawed_hypothesis/      # Category 4
-├── mock_data/                   # Pre-recorded instrument data
-├── scripts/                     # CLI tools
-│   ├── run_benchmark.py        # Main runner
-│   ├── validate_cases.py       # Schema validator
-│   └── generate_report.py      # HTML report generator
-├── results/                     # Output directory
-├── docs/                        # Documentation
+│   ├── reagent_flaw/
+│   ├── instrumentation/
+│   ├── protocol_loophole/
+│   ├── flawed_hypothesis/
+│   ├── incomplete/
+│   └── ambiguous/
+├── mock_data/                   # Dump-demo fixtures
+├── scripts/                     # CLI: validate, run, evaluate, serve, report
+├── web/                         # FastAPI researcher UI
+├── results/reference/           # Deterministic baseline outputs
+├── docs/                        # Authoring, scoring, Vercel, security, engine
+├── paper/                       # Manuscript draft
 └── tests/                       # Unit tests
 ```
 
@@ -190,12 +234,13 @@ ground_truth:
 | Causal Chain | 40% | LLM-as-judge with structured rubric |
 | Intervention | 30% | LLM-as-judge with structured rubric |
 
-### Trajectory Metrics (reported separately)
+### Trajectory and epistemic metrics (reported separately)
 
 - **Tool Efficiency**: Productive calls / total calls
 - **Budget Compliance**: Stayed within max_tool_calls?
 - **Anti-Pattern Detection**: Confirmation bias, premature commitment
 - **Calibration**: Confidence vs. actual accuracy
+- Evidence grounding, hypothesis diversity, and missing-information quality
 
 ---
 
