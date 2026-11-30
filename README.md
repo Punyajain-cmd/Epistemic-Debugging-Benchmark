@@ -55,8 +55,8 @@ The current starter set contains **30 validated YAML cases** across these domain
 
 ```bash
 # Clone the repository
-git clone https://github.com/Punyajain-cmd/Epistemic-Debugging-Benchmark.git
-cd Epistemic-Debugging-Benchmark
+git clone https://github.com/Punyajain-cmd/epidebug-failure-diagnosis-benchmark.git
+cd epidebug-failure-diagnosis-benchmark
 
 # Install with pip
 pip install -e ".[all]"
@@ -218,6 +218,6 @@ We welcome contributions! The easiest way to help:
 @misc{epidebug2025,
   title={EpiDebug: An Epistemic Debugging Benchmark for AI Scientific Reasoning},
   year={2025},
-  url={https://github.com/Punyajain-cmd/Epistemic-Debugging-Benchmark}
+  url={https://github.com/Punyajain-cmd/epidebug-failure-diagnosis-benchmark}
 }
 ```
