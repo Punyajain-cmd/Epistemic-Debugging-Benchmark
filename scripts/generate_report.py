@@ -431,10 +431,10 @@ def main(input_path: str, output_path: str):
 
     output_p = Path(output_path)
     output_p.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_p, "w") as f:
+    with open(output_p, "w", encoding="utf-8") as f:
         f.write(html)
 
-    console.print(f"[green]✅ Report saved to {output_p}[/green]")
+    console.print(f"[green]Report saved to {output_p}[/green]")
 
 
 if __name__ == "__main__":

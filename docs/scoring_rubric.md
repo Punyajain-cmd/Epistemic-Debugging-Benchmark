@@ -108,3 +108,16 @@ Across all test cases, how well does the model's stated confidence correlate wit
 ```
 calibration_error = mean(|confidence_i - accuracy_i|) across bins
 ```
+
+## Epistemic Metrics (Not Mixed Into the Primary Score)
+
+These are computed by `EpistemicScorer` and stored on `ScoreResult.epistemic`.
+
+| Metric | Meaning |
+|--------|---------|
+| Evidence grounding | Cited evidence overlaps the case text |
+| Calibration error | `|confidence - root_cause_score|` |
+| Confirmation bias | High if only one hypothesis and no contradictory evidence |
+| Hypothesis diversity | Scales with the number of competing explanations |
+| Missing-info quality | For incomplete cases, whether the model asked about withheld fields |
+

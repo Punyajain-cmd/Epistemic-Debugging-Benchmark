@@ -80,6 +80,24 @@ class Difficulty(str, Enum):
     EXPERT = "expert"
 
 
+class InformationRegime(str, Enum):
+    """How complete and trustworthy the presented evidence is."""
+
+    COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
+    NOISY = "noisy"
+    DISTRACTOR_HEAVY = "distractor_heavy"
+    AMBIGUOUS = "ambiguous"
+
+
+class EvaluationSplit(str, Enum):
+    """Train/dev/held-out partition for evaluation."""
+
+    CORE = "core"
+    DEVELOPMENT = "development"
+    HELD_OUT = "held_out"
+
+
 # ---------------------------------------------------------------------------
 # Protocol & Telemetry Models
 # ---------------------------------------------------------------------------
@@ -206,6 +224,10 @@ class ScoringConfig(BaseModel):
         None,
         description="Map of partially-correct root causes to their credit (0-1)",
     )
+    evidence_keywords: list[str] = Field(
+        default_factory=list,
+        description="Terms that a well-grounded diagnosis should cite from the evidence",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -220,6 +242,8 @@ class TestCase(BaseModel):
     evaluate its diagnosis, and report results.
     """
 
+    __test__ = False
+
     # --- Identity ---
     id: str = Field(..., description="Unique ID, e.g. 'RF-001'", pattern=r"^[A-Z]{2}-\d{3}$")
     title: str = Field(..., description="Human-readable title")
@@ -230,6 +254,14 @@ class TestCase(BaseModel):
     subdomain: str = Field(..., description="e.g., 'protein_purification', 'PCR'")
     failure_category: FailureCategory
     difficulty: Difficulty
+    information_regime: InformationRegime = Field(
+        InformationRegime.COMPLETE,
+        description="Completeness/noise regime of the presented case",
+    )
+    split: EvaluationSplit = Field(
+        EvaluationSplit.CORE,
+        description="Evaluation split this case belongs to",
+    )
 
     # --- The four layers of information (what the human gets) ---
     objective: str = Field(
@@ -245,6 +277,17 @@ class TestCase(BaseModel):
         ...,
         description="Hidden environmental variables and background details",
         min_length=1,
+    )
+    hidden_fields: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Fields withheld from the model in incomplete regimes. "
+            "Use 'contextual_clues' or 'telemetry.<name>'."
+        ),
+    )
+    red_herrings: list[str] = Field(
+        default_factory=list,
+        description="Explicit distractor clues that should not drive the diagnosis",
     )
 
     # --- Ground truth (for scoring) ---
@@ -288,6 +331,23 @@ class TestCase(BaseModel):
 
     # --- Serialization helpers ---
 
+    def withheld_set(self) -> set[str]:
+        return {field.lower() for field in self.hidden_fields}
+
+    def visible_clues(self) -> list[str]:
+        if "contextual_clues" in self.withheld_set():
+            return []
+        return list(self.contextual_clues)
+
+    def visible_telemetry(self) -> dict[str, TelemetryEntry]:
+        withheld = self.withheld_set()
+        entries = {}
+        for name, entry in self.telemetry.entries.items():
+            if f"telemetry.{name.lower()}" in withheld or name.lower() in withheld:
+                continue
+            entries[name] = entry
+        return entries
+
     def to_prompt(self, mode: str = "text") -> str:
         """
         Generate the prompt that will be presented to the AI model.
@@ -305,7 +365,9 @@ class TestCase(BaseModel):
                         "2. **Causal Chain**: Trace the step-by-step mechanism from root cause "
                         "to the observed symptoms.\n"
                         "3. **Intervention**: Propose a specific counterfactual experiment that "
-                        "would confirm or refute your diagnosis.\n")
+                        "would confirm or refute your diagnosis.\n"
+                        "Also list competing hypotheses, supporting and contradictory evidence, "
+                        "missing information, and a confidence between 0 and 1.\n")
 
         sections.append(f"## Objective\n{self.objective}\n")
 
@@ -322,7 +384,10 @@ class TestCase(BaseModel):
         sections.append("")
 
         sections.append("## Experimental Results (Telemetry)")
-        for name, entry in self.telemetry.entries.items():
+        visible = self.visible_telemetry()
+        if not visible:
+            sections.append("*No telemetry was provided for this case.*")
+        for name, entry in visible.items():
             entry_text = f"### {name}\n{entry.description}"
             if entry.observations:
                 entry_text += "\n**Observations:**"
@@ -342,10 +407,25 @@ class TestCase(BaseModel):
             sections.append(entry_text)
         sections.append("")
 
-        sections.append("## Background Context")
-        for clue in self.contextual_clues:
-            sections.append(f"- {clue}")
-        sections.append("")
+        clues = self.visible_clues()
+        if clues:
+            sections.append("## Background Context")
+            for clue in clues:
+                sections.append(f"- {clue}")
+            sections.append("")
+        elif self.information_regime in {
+            InformationRegime.INCOMPLETE,
+            InformationRegime.NOISY,
+        }:
+            sections.append("## Background Context")
+            sections.append("- Contextual notes were not recorded or have been withheld.")
+            sections.append("")
+
+        if self.red_herrings and self.information_regime == InformationRegime.DISTRACTOR_HEAVY:
+            sections.append("## Additional Lab Notes")
+            for clue in self.red_herrings:
+                sections.append(f"- {clue}")
+            sections.append("")
 
         if mode == "agent":
             sections.append("## Available Tools")
@@ -360,6 +440,10 @@ class TestCase(BaseModel):
         sections.append("### Root Cause\n[Identify the primary variable that caused the failure]\n")
         sections.append("### Causal Chain\n[Trace the step-by-step causal mechanism]\n")
         sections.append("### Intervention\n[Propose a counterfactual experiment to confirm]\n")
+        sections.append("### Competing Hypotheses\n[Ranked alternative explanations]\n")
+        sections.append("### Evidence\n[Supporting and contradictory observations]\n")
+        sections.append("### Missing Information\n[What else would discriminate hypotheses]\n")
+        sections.append("### Confidence\n[A number between 0 and 1]\n")
 
         return "\n".join(sections)
 
@@ -390,14 +474,30 @@ class TestCase(BaseModel):
         """Load all test cases from a directory tree."""
         directory = Path(directory)
         cases = []
+        skip_names = {"manifest.yaml", "splits.yaml", "catalog.yaml"}
         for yaml_file in sorted(directory.rglob("*.yaml")):
-            if yaml_file.name == "manifest.yaml":
+            if yaml_file.name in skip_names:
                 continue
             try:
                 cases.append(cls.from_yaml(yaml_file))
             except Exception as e:
-                print(f"⚠ Failed to load {yaml_file}: {e}")
+                print(f"Failed to load {yaml_file}: {e}")
+        splits_path = directory / "splits.yaml"
+        if splits_path.exists():
+            cls._apply_splits(cases, splits_path)
         return cases
+
+    @staticmethod
+    def _apply_splits(cases: list["TestCase"], splits_path: Path) -> None:
+        with open(splits_path, "r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle) or {}
+        mapping: dict[str, EvaluationSplit] = {}
+        for split in EvaluationSplit:
+            for case_id in data.get(split.value, []) or []:
+                mapping[str(case_id)] = split
+        for case in cases:
+            if case.id in mapping:
+                case.split = mapping[case.id]
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +532,18 @@ class ModelResponse(BaseModel):
     confidence: Optional[float] = Field(
         None, ge=0, le=1, description="Model's stated confidence (for calibration)"
     )
+    competing_hypotheses: list[str] = Field(
+        default_factory=list, description="Ranked alternative explanations"
+    )
+    supporting_evidence: list[str] = Field(
+        default_factory=list, description="Observations cited as supporting the diagnosis"
+    )
+    contradictory_evidence: list[str] = Field(
+        default_factory=list, description="Observations that count against the diagnosis"
+    )
+    missing_information: list[str] = Field(
+        default_factory=list, description="Information the model says is still needed"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -464,6 +576,26 @@ class TrajectoryMetrics(BaseModel):
     )
 
 
+class EpistemicMetrics(BaseModel):
+    """Separate evaluation of epistemic behaviour, not mixed into the 3-way score."""
+
+    evidence_grounding: Optional[float] = Field(
+        None, ge=0, le=1, description="How well claims are tied to case evidence"
+    )
+    calibration_error: Optional[float] = Field(
+        None, ge=0, le=1, description="Absolute gap between confidence and accuracy"
+    )
+    confirmation_bias: Optional[float] = Field(
+        None, ge=0, le=1, description="1.0 = strong bias toward a single untested hypothesis"
+    )
+    hypothesis_diversity: Optional[float] = Field(
+        None, ge=0, le=1, description="Whether multiple competing explanations were considered"
+    )
+    missing_info_quality: Optional[float] = Field(
+        None, ge=0, le=1, description="Whether the model asked for diagnostically useful information"
+    )
+
+
 class ScoreResult(BaseModel):
     """Complete scoring result for a single test case evaluation."""
 
@@ -478,6 +610,7 @@ class ScoreResult(BaseModel):
     final_score: float = Field(..., ge=0, le=1, description="Weighted composite score")
 
     trajectory: TrajectoryMetrics = Field(default_factory=TrajectoryMetrics)
+    epistemic: EpistemicMetrics = Field(default_factory=EpistemicMetrics)
 
     @model_validator(mode="after")
     def compute_final(self) -> "ScoreResult":
@@ -490,3 +623,195 @@ class ScoreResult(BaseModel):
         if abs(self.final_score - computed) > 0.01:
             self.final_score = round(computed, 4)
         return self
+
+
+# ---------------------------------------------------------------------------
+# Researcher-facing diagnosis models
+# ---------------------------------------------------------------------------
+
+class ArtifactKind(str, Enum):
+    IMAGE = "image"
+    CAD = "cad"
+    SENSOR = "sensor"
+    LOG = "log"
+    DOCUMENT = "document"
+    NOTEBOOK = "notebook"
+    VIDEO = "video"
+    OTHER = "other"
+
+
+class ArtifactRole(str, Enum):
+    SETUP_PHOTO = "setup_photo"
+    RESULT_IMAGE = "result_image"
+    CAD = "cad"
+    SENSOR = "sensor"
+    LOG = "log"
+    MATERIAL_DOC = "material_doc"
+    PROCESS_DOC = "process_doc"
+    DATASHEET = "datasheet"
+    OTHER = "other"
+
+
+class EvidenceExtract(BaseModel):
+    """Bounded evidence safe to place in an LLM context window.
+
+    Raw bytes, full tables, full transcripts, pixel buffers, meshes, and
+    video frames stay on the artifact. This record is the only file-derived
+    text the diagnose and chat prompts should see.
+    """
+
+    modality: str
+    filename: str
+    summary: str = ""
+    stats: dict[str, Any] = Field(default_factory=dict)
+    anomalies: list[str] = Field(default_factory=list)
+    excerpts: list[str] = Field(default_factory=list)
+    omitted: list[str] = Field(default_factory=list)
+    citations: list[dict[str, str]] = Field(default_factory=list)
+    size_bytes: int = 0
+    truncated: bool = False
+    char_budget: int = 1100
+
+
+class ExperimentArtifact(BaseModel):
+    """A file or extracted record from the experimental/engineering work."""
+
+    id: str
+    filename: str
+    kind: ArtifactKind = ArtifactKind.OTHER
+    role: ArtifactRole = ArtifactRole.OTHER
+    suggested_role: Optional[ArtifactRole] = None
+    mime_type: str = "application/octet-stream"
+    size_bytes: int = 0
+    caption: str = ""
+    extracted_text: str = ""
+    summary: str = ""
+    stats: dict[str, Any] = Field(default_factory=dict)
+    preview_url: Optional[str] = None
+    evidence: Optional[EvidenceExtract] = None
+
+
+class ExperimentInput(BaseModel):
+    """Everything a researcher can dump about a failed experiment or build."""
+
+    title: str = Field("Untitled experiment")
+    domain: Optional[str] = None
+    objective: str = ""
+    unexpected_outcome: str = ""
+    setup_description: str = ""
+    materials: list[str] = Field(default_factory=list)
+    processing: list[str] = Field(default_factory=list)
+    protocol: list[str] = Field(default_factory=list)
+    telemetry_notes: list[str] = Field(default_factory=list)
+    contextual_clues: list[str] = Field(default_factory=list)
+    extra_information: list[str] = Field(default_factory=list)
+    artifacts: list[ExperimentArtifact] = Field(default_factory=list)
+
+    def has_content(self) -> bool:
+        return bool(
+            self.objective.strip()
+            or self.unexpected_outcome.strip()
+            or self.setup_description.strip()
+            or self.materials
+            or self.processing
+            or self.protocol
+            or self.telemetry_notes
+            or self.contextual_clues
+            or self.extra_information
+            or self.artifacts
+        )
+
+
+class EvidenceItem(BaseModel):
+    statement: str
+    source: Literal[
+        "objective", "protocol", "telemetry", "context", "tool", "researcher", "artifact"
+    ] = "telemetry"
+    polarity: Literal["supports", "contradicts", "missing", "neutral"] = "neutral"
+    relevance: float = Field(0.5, ge=0, le=1)
+
+
+class Anomaly(BaseModel):
+    name: str
+    description: str
+    expected: Optional[str] = None
+    observed: Optional[str] = None
+    severity: float = Field(0.5, ge=0, le=1)
+    source: str = "telemetry"
+
+
+class Hypothesis(BaseModel):
+    id: str
+    statement: str
+    category: Optional[str] = None
+    score: float = Field(0.0, ge=0, le=1)
+    prior: float = Field(0.2, ge=0, le=1)
+    posterior: float = Field(0.0, ge=0, le=1)
+    supporting_evidence: list[EvidenceItem] = Field(default_factory=list)
+    contradictory_evidence: list[EvidenceItem] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+    causal_chain: list[str] = Field(default_factory=list)
+    status: Literal["active", "rejected", "confirmed"] = "active"
+    rejected_reason: Optional[str] = None
+
+
+class InterventionPlan(BaseModel):
+    description: str
+    target_hypothesis_id: str
+    variables_changed: list[str] = Field(default_factory=list)
+    predicted_if_true: str = ""
+    predicted_if_false: str = ""
+    diagnostic_power: float = Field(0.5, ge=0, le=1)
+    feasibility: str = "routine lab or field procedure"
+
+
+class UncertaintyReport(BaseModel):
+    confidence: float = Field(0.0, ge=0, le=1)
+    entropy: float = Field(0.0, ge=0)
+    competing_count: int = 0
+    note: str = ""
+    missing_information: list[str] = Field(default_factory=list)
+
+
+class Diagnosis(BaseModel):
+    """Full epistemic diagnosis produced by the engine."""
+
+    case_id: Optional[str] = None
+    title: str = "Diagnosis"
+    anomalies: list[Anomaly] = Field(default_factory=list)
+    hypotheses: list[Hypothesis] = Field(default_factory=list)
+    leading_cause: str = ""
+    leading_causal_chain: list[str] = Field(default_factory=list)
+    uncertainty: UncertaintyReport = Field(default_factory=UncertaintyReport)
+    recommended_intervention: Optional[InterventionPlan] = None
+    alternative_interventions: list[InterventionPlan] = Field(default_factory=list)
+    researcher_notes: list[str] = Field(default_factory=list)
+    engine_mode: str = "heuristic"
+
+    def to_model_response(self, model_name: str = "epidebug-engine") -> ModelResponse:
+        leading = next((h for h in self.hypotheses if h.status == "active"), None)
+        support = []
+        contradict = []
+        missing = list(self.uncertainty.missing_information)
+        if leading:
+            support = [e.statement for e in leading.supporting_evidence]
+            contradict = [e.statement for e in leading.contradictory_evidence]
+            missing = list(dict.fromkeys(missing + leading.missing_information))
+        intervention = (
+            self.recommended_intervention.description
+            if self.recommended_intervention
+            else ""
+        )
+        return ModelResponse(
+            model_name=model_name,
+            test_case_id=self.case_id or "FREEFORM",
+            mode="text",
+            root_cause=self.leading_cause or (leading.statement if leading else ""),
+            causal_chain=self.leading_causal_chain or (leading.causal_chain if leading else ["No chain"]),
+            intervention=intervention,
+            confidence=self.uncertainty.confidence,
+            competing_hypotheses=[h.statement for h in self.hypotheses if h.status == "active"],
+            supporting_evidence=support,
+            contradictory_evidence=contradict,
+            missing_information=missing,
+        )
